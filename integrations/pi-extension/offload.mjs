@@ -4,8 +4,8 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { provider } from '../catalog.mjs'
 
-// Approximate 50k tokens including tool definitions. Keep Pi's original session intact.
-const budget = 150_000
+// Keep long task history bounded without deleting the original Pi session.
+const budget = 250_000
 
 const byteLength = value => Buffer.byteLength(JSON.stringify(value) ?? '')
 
@@ -176,7 +176,12 @@ export function registerOffload(pi, baseUrl) {
 
     if (size > budget) {
       const messages = [...result.messages]
-      const recent = messages.findLastIndex(m => m.role === 'user' || m.role === 'assistant')
+      let recent = messages.length
+      let protectedBytes = 0
+      while (recent > 0 && protectedBytes < 32768) {
+        recent--
+        protectedBytes += byteLength(messages[recent])
+      }
       // Lossless first: exact duplicate tool results keep one full copy in
       // history; later copies become a hash + full-text file reference.
       const seenToolText = new Set()
@@ -215,7 +220,7 @@ export function registerOffload(pi, baseUrl) {
       // Then offload old large text. A second, tighter pass keeps the
       // 150KB budget from being defeated by many head/tail excerpts;
       // the complete original remains in the referenced local file.
-      for (const [minimum, head, tail] of [[2048, 768, 384], [512, 192, 96]]) {
+      for (const [minimum, head, tail] of [[2048, 768, 384], [512, 96, 48]]) {
         for (const role of ['tool', 'assistant']) {
           for (let i = 0; i < recent && size > budget; i++) {
             const message = messages[i]
@@ -242,12 +247,29 @@ export function registerOffload(pi, baseUrl) {
           }
         }
       }
+      // Old assistant tool-call arguments can dominate the payload
+      // (large edit/write/bash inputs) even when message content is small.
+      for (let i = 0; i < recent && size > budget; i++) {
+        const message = messages[i]
+        if (message.role !== 'assistant' || !Array.isArray(message.tool_calls)) continue
+        let changed = false
+        const toolCalls = message.tool_calls.map(call => {
+          const args = call.function?.arguments
+          if (size <= budget || typeof args !== 'string' || args.length <= 512 ||
+              args.includes('[Full text: ')) return call
+          const replacement = offloadText(args, 96, 48)
+          size -= byteLength(args) - byteLength(replacement)
+          changed = true
+          return { ...call, function: { ...call.function, arguments: replacement } }
+        })
+        if (changed) messages[i] = { ...message, tool_calls: toolCalls }
+      }
       // If excerpts alone still exceed the budget, shrink only the
       // excerpt around the same full-text reference.
       const shrinkExcerpt = text => {
         const match = text.match(/\n\[Full text: ([^\]]+)\]\n/)
         if (!match || text.length <= 384) return text
-        return text.slice(0, 160) + '\n[Full text: ' + match[1] + ']\n' + text.slice(-80)
+        return text.slice(0, 64) + '\n[Full text: ' + match[1] + ']\n' + text.slice(-32)
       }
       for (let i = 0; i < recent && size > budget; i++) {
         const message = messages[i]
