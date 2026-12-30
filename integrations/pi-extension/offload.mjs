@@ -58,7 +58,7 @@ export function registerOffload(pi, baseUrl) {
     if (!conversationId) return
     for (const state of deltaState.values()) state.conversationId = conversationId
   })
-  const offloadText = text => {
+  const offloadText = (text, head = 768, tail = 384) => {
     directory ??= mkdtempSync(join(tmpdir(), 'gwb-pi-'))
     const file = join(directory, hash('sha256', text) + '.txt')
     try {
@@ -66,7 +66,18 @@ export function registerOffload(pi, baseUrl) {
     } catch (error) {
       if (error.code !== 'EEXIST' || readFileSync(file, 'utf8') !== text) throw error
     }
-    return text.slice(0, 768) + '\n[Full text: ' + file + ']\n' + text.slice(-384)
+    return text.slice(0, head) + '\n[Full text: ' + file + ']\n' + text.slice(-tail)
+  }
+  const duplicateText = text => {
+    directory ??= mkdtempSync(join(tmpdir(), 'gwb-pi-'))
+    const digest = hash('sha256', text)
+    const file = join(directory, digest + '.txt')
+    try {
+      writeFileSync(file, text, { mode: 0o600, flag: 'wx' })
+    } catch (error) {
+      if (error.code !== 'EEXIST' || readFileSync(file, 'utf8') !== text) throw error
+    }
+    return '[Exact duplicate of an earlier tool result. SHA-256: ' + digest + '. Full text: ' + file + ']'
   }
   pi.on('session_shutdown', () => {
     if (directory) rmSync(directory, { recursive: true, force: true })
@@ -166,25 +177,98 @@ export function registerOffload(pi, baseUrl) {
     if (size > budget) {
       const messages = [...result.messages]
       const recent = messages.findLastIndex(m => m.role === 'user' || m.role === 'assistant')
-      for (const role of ['tool', 'assistant']) {
-        for (let i = 0; i < recent && size > budget; i++) {
-          const message = messages[i]
-          if (message.role !== role) continue
-          if (typeof message.content === 'string' && message.content.length > 2048) {
-            const content = offloadText(message.content)
-            size -= byteLength(message.content) - byteLength(content)
-            messages[i] = { ...message, content }
-          } else if (Array.isArray(message.content)) {
+      // Lossless first: exact duplicate tool results keep one full copy in
+      // history; later copies become a hash + full-text file reference.
+      const seenToolText = new Set()
+      for (let i = 0; i < recent && size > budget; i++) {
+        const message = messages[i]
+        if (message.role !== 'tool') continue
+        const texts = typeof message.content === 'string'
+          ? [message.content]
+          : Array.isArray(message.content)
+            ? message.content.map(part => part?.text).filter(text => typeof text === 'string')
+            : []
+        for (const text of texts) {
+          if (text.length <= 512) continue
+          const digest = hash('sha256', text)
+          if (!seenToolText.has(digest)) {
+            seenToolText.add(digest)
+            continue
+          }
+          const replacement = duplicateText(text)
+          if (typeof message.content === 'string') {
+            size -= byteLength(message.content) - byteLength(replacement)
+            messages[i] = { ...message, content: replacement }
+          } else {
             let changed = false
             const content = message.content.map(part => {
-              if (size <= budget || typeof part?.text !== 'string' || part.text.length <= 2048) return part
-              const text = offloadText(part.text)
-              size -= byteLength(part.text) - byteLength(text)
+              if (part?.text !== text) return part
+              size -= byteLength(part.text) - byteLength(replacement)
               changed = true
-              return { ...part, text }
+              return { ...part, text: replacement }
             })
             if (changed) messages[i] = { ...message, content }
           }
+          break
+        }
+      }
+      // Then offload old large text. A second, tighter pass keeps the
+      // 150KB budget from being defeated by many head/tail excerpts;
+      // the complete original remains in the referenced local file.
+      for (const [minimum, head, tail] of [[2048, 768, 384], [512, 192, 96]]) {
+        for (const role of ['tool', 'assistant']) {
+          for (let i = 0; i < recent && size > budget; i++) {
+            const message = messages[i]
+            if (message.role !== role) continue
+            if (typeof message.content === 'string' && message.content.length > minimum &&
+                !message.content.includes('[Full text: ') &&
+                !message.content.startsWith('[Exact duplicate of an earlier tool result.')) {
+              const content = offloadText(message.content, head, tail)
+              size -= byteLength(message.content) - byteLength(content)
+              messages[i] = { ...message, content }
+            } else if (Array.isArray(message.content)) {
+              let changed = false
+              const content = message.content.map(part => {
+                if (size <= budget || typeof part?.text !== 'string' || part.text.length <= minimum ||
+                    part.text.includes('[Full text: ') ||
+                    part.text.startsWith('[Exact duplicate of an earlier tool result.')) return part
+                const text = offloadText(part.text, head, tail)
+                size -= byteLength(part.text) - byteLength(text)
+                changed = true
+                return { ...part, text }
+              })
+              if (changed) messages[i] = { ...message, content }
+            }
+          }
+        }
+      }
+      // If excerpts alone still exceed the budget, shrink only the
+      // excerpt around the same full-text reference.
+      const shrinkExcerpt = text => {
+        const match = text.match(/\n\[Full text: ([^\]]+)\]\n/)
+        if (!match || text.length <= 384) return text
+        return text.slice(0, 160) + '\n[Full text: ' + match[1] + ']\n' + text.slice(-80)
+      }
+      for (let i = 0; i < recent && size > budget; i++) {
+        const message = messages[i]
+        if (message.role !== 'tool' && message.role !== 'assistant') continue
+        if (typeof message.content === 'string') {
+          const content = shrinkExcerpt(message.content)
+          if (content !== message.content) {
+            size -= byteLength(message.content) - byteLength(content)
+            messages[i] = { ...message, content }
+          }
+        } else if (Array.isArray(message.content)) {
+          let changed = false
+          const content = message.content.map(part => {
+            if (size <= budget || typeof part?.text !== 'string') return part
+            const text = shrinkExcerpt(part.text)
+            if (text === part.text) return part
+            size -= byteLength(part.text) - byteLength(text)
+            changed = true
+            return { ...part, text }
+          })
+          if (changed) messages[i] = { ...message, content }
         }
       }
       result = { ...result, messages }
