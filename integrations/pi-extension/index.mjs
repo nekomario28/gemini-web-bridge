@@ -16,13 +16,18 @@ export default async pi => {
     const live = await catalog(baseUrl, token, null, 2000, 'no-cache')
       .catch(() => catalog(baseUrl, token, null, 500, 'only-if-cached'))
       .catch(() => null)
-    if (live?.models.length) lastKnown = piModels(live.models)
+    if (live?.models.length) {
+      const names = new Map(models.map(m => [m.id, m.name]))
+      const filtered = live.models.filter(m => names.has(m.id)).map(m => ({ ...m, name: names.get(m.id) || m.name }))
+      if (filtered.length) lastKnown = piModels(filtered)
+    }
     return lastKnown
   }
 
   registerOffload(pi, baseUrl)
   pi.registerProvider(provider, {
     name: 'Gemini Web', api: 'openai-completions', baseUrl,
-    apiKey: token, authHeader: true, models: await refreshModels(), refreshModels,
+    apiKey: token, authHeader: true, headers: { 'X-GWB-Wait': '300' },
+    models: await refreshModels(), refreshModels,
   })
 }

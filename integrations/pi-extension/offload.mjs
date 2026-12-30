@@ -1,15 +1,58 @@
 import { hash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { provider } from '../catalog.mjs'
 
 // Approximate 50k tokens including tool definitions. Keep Pi's original session intact.
 const budget = 150_000
 
+const byteLength = value => Buffer.byteLength(JSON.stringify(value) ?? '')
+
+function recordMetrics(payload, model, result) {
+  if (process.env.GEMINI_WEB_PI_METRICS === '0') return
+  try {
+    const roles = {}
+    const shapes = {}
+    for (const message of payload.messages) {
+      const role = message?.role ?? 'unknown'
+      roles[role] = (roles[role] ?? 0) + byteLength(message)
+      const shape = Array.isArray(message?.content) ? 'array' : typeof message?.content
+      shapes[shape] = (shapes[shape] ?? 0) + 1
+    }
+    const tools = (payload.tools ?? []).map(tool => ({
+      name: tool.function?.name ?? tool.name ?? tool.type ?? 'unknown',
+      bytes: byteLength(tool),
+    })).sort((a, b) => b.bytes - a.bytes)
+    const directory = join(homedir(), '.gemini-web-bridge')
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    appendFileSync(join(directory, 'pi-payload-metrics.jsonl'), JSON.stringify({
+      at: new Date().toISOString(), model: model.id,
+      totalBytes: byteLength(payload), resultBytes: byteLength(result ?? payload),
+      messageCount: payload.messages.length, roleBytes: roles, contentShapes: shapes,
+      toolCount: tools.length, toolBytes: tools.reduce((sum, tool) => sum + tool.bytes, 0),
+      resultToolCount: result?.tools?.length ?? tools.length,
+      resultToolBytes: (result?.tools ?? []).reduce((sum, tool) => sum + byteLength(tool), 0),
+      largestTools: tools.slice(0, 15),
+    }) + '\n', { mode: 0o600 })
+  } catch {
+    // Metrics must never break a model request.
+  }
+}
+
 export function registerOffload(pi, baseUrl) {
   if (process.env.GEMINI_WEB_PI_OFFLOAD === '0') return
   let directory
+  const offloadText = text => {
+    directory ??= mkdtempSync(join(tmpdir(), 'gwb-pi-'))
+    const file = join(directory, hash('sha256', text) + '.txt')
+    try {
+      writeFileSync(file, text, { mode: 0o600, flag: 'wx' })
+    } catch (error) {
+      if (error.code !== 'EEXIST' || readFileSync(file, 'utf8') !== text) throw error
+    }
+    return text.slice(0, 768) + '\n[Full text: ' + file + ']\n' + text.slice(-384)
+  }
   pi.on('session_shutdown', () => {
     if (directory) rmSync(directory, { recursive: true, force: true })
     directory = undefined
@@ -18,27 +61,61 @@ export function registerOffload(pi, baseUrl) {
     if (model?.provider !== provider || model.baseUrl !== baseUrl || !model.id.endsWith('-task') ||
         payload?.model !== model.id || !Array.isArray(payload.messages) || payload.tool_choice === 'none' ||
         !payload.tools?.some(tool => tool.function?.name === 'read')) return
-    let size = Buffer.byteLength(JSON.stringify(payload))
-    if (size <= budget) return
-    const messages = [...payload.messages]
-    const recent = messages.findLastIndex(m => m.role === 'user' || m.role === 'assistant')
-    for (const role of ['tool', 'assistant']) {
-      for (let i = 0; i < recent && size > budget; i++) {
-        const message = messages[i]
-        const text = message.content
-        if (message.role !== role || typeof text !== 'string' || text.length <= 2048) continue
-        directory ??= mkdtempSync(join(tmpdir(), 'gwb-pi-'))
-        const file = join(directory, hash('sha256', text) + '.txt')
-        try {
-          writeFileSync(file, text, { mode: 0o600, flag: 'wx' })
-        } catch (error) {
-          if (error.code !== 'EEXIST' || readFileSync(file, 'utf8') !== text) throw error
-        }
-        const content = text.slice(0, 768) + '\n[Full text: ' + file + ']\n' + text.slice(-384)
-        size -= Buffer.byteLength(JSON.stringify(text)) - Buffer.byteLength(JSON.stringify(content))
-        messages[i] = { ...message, content }
+
+    const usedTools = new Set(['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'])
+    for (const message of payload.messages) {
+      for (const call of message.tool_calls ?? []) {
+        const name = call.function?.name ?? call.name
+        if (name) usedTools.add(name)
       }
+      if (Array.isArray(message.content)) {
+        for (const part of message.content) {
+          if ((part?.type === 'toolCall' || part?.type === 'tool_call') && part.name) usedTools.add(part.name)
+        }
+      }
+      if (message.role === 'tool' && message.name) usedTools.add(message.name)
     }
-    return { ...payload, messages }
+    const pruneTools = process.env.GEMINI_WEB_PI_TOOL_PRUNE !== '0'
+    const seenTools = new Set()
+    const tools = payload.tools.filter(tool => {
+      const name = tool.function?.name ?? tool.name
+      if (pruneTools && !usedTools.has(name)) return false
+      const key = JSON.stringify(tool)
+      if (seenTools.has(key)) return false
+      seenTools.add(key)
+      return true
+    })
+    let result = tools.length === payload.tools.length ? payload : { ...payload, tools }
+    let size = byteLength(result)
+
+    if (size > budget) {
+      const messages = [...result.messages]
+      const recent = messages.findLastIndex(m => m.role === 'user' || m.role === 'assistant')
+      for (const role of ['tool', 'assistant']) {
+        for (let i = 0; i < recent && size > budget; i++) {
+          const message = messages[i]
+          if (message.role !== role) continue
+          if (typeof message.content === 'string' && message.content.length > 2048) {
+            const content = offloadText(message.content)
+            size -= byteLength(message.content) - byteLength(content)
+            messages[i] = { ...message, content }
+          } else if (Array.isArray(message.content)) {
+            let changed = false
+            const content = message.content.map(part => {
+              if (size <= budget || typeof part?.text !== 'string' || part.text.length <= 2048) return part
+              const text = offloadText(part.text)
+              size -= byteLength(part.text) - byteLength(text)
+              changed = true
+              return { ...part, text }
+            })
+            if (changed) messages[i] = { ...message, content }
+          }
+        }
+      }
+      result = { ...result, messages }
+    }
+
+    recordMetrics(payload, model, result)
+    return result === payload ? undefined : result
   })
 }

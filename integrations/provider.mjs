@@ -59,7 +59,8 @@ function checkMetadata(reply, request) {
   }
   if (isContextError(reply.error)) throw new ContextOverflow(contextError.message)
   const effort = request.reasoning_effort ?? reasoningLevel(request) ?? request.extra_body?.google?.thinking_config?.thinking_level
-  if (reply.error || (reply.model != null && reply.model !== request.model) ||
+  const aliasTarget = typeof request.model === 'string' ? request.model.replace(/-(?:1|2)-/, '-') : request.model
+  if (reply.error || (reply.model != null && reply.model !== request.model && reply.model !== aliasTarget) ||
       (effort != null && ((reply.thinking_level != null && reply.thinking_level !== effort) ||
         (reply.reasoning?.effort != null && reply.reasoning.effort !== effort) ||
         (reply.reasoning_effort != null && reply.reasoning_effort !== effort)))) {
@@ -552,7 +553,8 @@ export async function openProvider(url, key, models, {
     try {
       response = await fetch(endpoint.url + (responses ? '/responses' : '/chat/completions'), {
         method: 'POST', body, redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json', ...(endpoint.key && { Authorization: 'Bearer ' + endpoint.key }) },
+        headers: { 'Content-Type': 'application/json', ...(endpoint.key && { Authorization: 'Bearer ' + endpoint.key }),
+          ...(/^gemini-(1|2)-/.test(request.model) && { 'X-Gemini-Web2API-Account': request.model.match(/^gemini-(1|2)-/)[1] }) },
       })
       if (!response.ok) return await handleHttpError(response, completion)
       const provider = response.headers.get('x-provider-model')
