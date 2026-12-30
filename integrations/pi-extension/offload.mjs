@@ -85,7 +85,7 @@ export function registerOffload(pi, baseUrl) {
       seenTools.add(key)
       return true
     })
-    const dietTools = process.env.GEMINI_WEB_PI_DIET === '0' ? tools : tools.map(tool => {
+    const dietTools = process.env.GEMINI_WEB_PI_DIET !== '1' ? tools : tools.map(tool => {
       const description = tool.function?.description
       if (typeof description !== 'string' || description.length <= 240) return tool
       return { ...tool, function: { ...tool.function, description: description.slice(0, 240) } }
@@ -94,7 +94,7 @@ export function registerOffload(pi, baseUrl) {
       ? payload
       : { ...payload, tools: dietTools }
 
-    if (process.env.GEMINI_WEB_PI_DIET !== '0') {
+    if (process.env.GEMINI_WEB_PI_DIET === '1') {
       const messages = result.messages
       const system = messages.filter(message => message.role === 'system')
       const rest = messages.filter(message => message.role !== 'system')
