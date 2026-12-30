@@ -559,6 +559,8 @@ export async function openProvider(url, key, models, {
       if (!response.ok) return await handleHttpError(response, completion)
       const provider = response.headers.get('x-provider-model')
       if (provider) trace.observe({ provider_model: provider }, true)
+      const conversationId = response.headers.get('x-conversation-id')
+      if (conversationId && !res.headersSent) res.setHeader('x-conversation-id', conversationId)
 
       // Even a partial first JSON object might contain output we cannot yet classify.
       completion.started = true

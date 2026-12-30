@@ -43,6 +43,21 @@ function recordMetrics(payload, model, result) {
 export function registerOffload(pi, baseUrl) {
   if (process.env.GEMINI_WEB_PI_OFFLOAD === '0') return
   let directory
+  const deltaState = new Map()
+  const messageHash = message => hash('sha256', JSON.stringify(message))
+  pi.on('after_provider_response', event => {
+    const headers = event.headers ?? {}
+    const conversationId = headers['x-conversation-id'] ?? headers['X-Conversation-ID']
+    for (const state of deltaState.values()) {
+      if (event.status >= 400) state.conversationId = undefined
+      else if (conversationId) state.conversationId = conversationId
+    }
+  })
+  pi.on('provider_stream_event', event => {
+    const conversationId = event.data?.conversation_id ?? event.data?.conversationId
+    if (!conversationId) return
+    for (const state of deltaState.values()) state.conversationId = conversationId
+  })
   const offloadText = text => {
     directory ??= mkdtempSync(join(tmpdir(), 'gwb-pi-'))
     const file = join(directory, hash('sha256', text) + '.txt')
@@ -56,6 +71,7 @@ export function registerOffload(pi, baseUrl) {
   pi.on('session_shutdown', () => {
     if (directory) rmSync(directory, { recursive: true, force: true })
     directory = undefined
+    deltaState.clear()
   })
   pi.on('before_provider_request', ({ payload }, { model }) => {
     if (model?.provider !== provider || model.baseUrl !== baseUrl || !model.id.endsWith('-task') ||
@@ -172,6 +188,22 @@ export function registerOffload(pi, baseUrl) {
         }
       }
       result = { ...result, messages }
+    }
+
+    if (process.env.GEMINI_WEB_PI_DELTA === '1' && process.env.GEMINI_WEB_PI_DIET !== '1') {
+      const state = deltaState.get(model.id) ?? {}
+      const hashes = payload.messages.map(messageHash)
+      const prefixMatches = state.hashes?.length &&
+        state.hashes.every((value, index) => hashes[index] === value) &&
+        payload.messages[state.hashes.length]?.role === 'assistant'
+      if (state.conversationId && prefixMatches) {
+        const lastAssistant = result.messages.findLastIndex(message => message.role === 'assistant')
+        const delta = lastAssistant >= 0 ? result.messages.slice(lastAssistant + 1) : []
+        if (delta.length && delta.every(message => message.role !== 'system')) {
+          result = { ...result, messages: delta, conversation_id: state.conversationId }
+        }
+      }
+      deltaState.set(model.id, { ...state, hashes })
     }
 
     recordMetrics(payload, model, result)
