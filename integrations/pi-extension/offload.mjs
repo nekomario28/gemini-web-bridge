@@ -62,7 +62,7 @@ export function registerOffload(pi, baseUrl) {
         payload?.model !== model.id || !Array.isArray(payload.messages) || payload.tool_choice === 'none' ||
         !payload.tools?.some(tool => tool.function?.name === 'read')) return
 
-    const usedTools = new Set(['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls'])
+    const usedTools = new Set(['read', 'bash', 'edit', 'write'])
     for (const message of payload.messages) {
       for (const call of message.tool_calls ?? []) {
         const name = call.function?.name ?? call.name
@@ -85,7 +85,66 @@ export function registerOffload(pi, baseUrl) {
       seenTools.add(key)
       return true
     })
-    let result = tools.length === payload.tools.length ? payload : { ...payload, tools }
+    const dietTools = process.env.GEMINI_WEB_PI_DIET === '0' ? tools : tools.map(tool => {
+      const description = tool.function?.description
+      if (typeof description !== 'string' || description.length <= 240) return tool
+      return { ...tool, function: { ...tool.function, description: description.slice(0, 240) } }
+    })
+    let result = dietTools.length === payload.tools.length && dietTools.every((tool, i) => tool === payload.tools[i])
+      ? payload
+      : { ...payload, tools: dietTools }
+
+    if (process.env.GEMINI_WEB_PI_DIET !== '0') {
+      const messages = result.messages
+      const system = messages.filter(message => message.role === 'system')
+      const rest = messages.filter(message => message.role !== 'system')
+      const firstUser = rest.find(message => message.role === 'user')
+      let tail = rest.slice(-16)
+      while (tail.length && tail[0].role === 'tool') tail = tail.slice(1)
+      const omitted = rest.length - tail.length - (firstUser && !tail.includes(firstUser) ? 1 : 0)
+      const compactSystem = system.map(message => {
+        if (typeof message.content !== 'string' || message.content.length <= 12000) return message
+        const fileText = offloadText(message.content)
+        const path = fileText.split('[Full text: ')[1]?.split(']')[0]
+        return {
+          ...message,
+          content: [
+            'You are a coding agent working through local tools.',
+            'Use read/bash/edit/write. Inspect files before editing, run relevant tests, and keep changes minimal.',
+            'The full original system/context instructions are stored locally at: ' + path,
+            'Read that file only if a project rule or instruction detail is needed.',
+          ].join('\n'),
+        }
+      })
+      const compiled = [...compactSystem]
+      if (firstUser && !tail.includes(firstUser)) compiled.push(firstUser)
+      if (omitted > 0) {
+        compiled.push({
+          role: 'user',
+          content: '[Context compiler: ' + omitted + ' older messages omitted from this request. ' +
+            'The local session remains intact; use read/bash to inspect the workspace and current files instead of relying on omitted history.]',
+        })
+      }
+      compiled.push(...tail)
+      const dietMessages = compiled.map((message, index) => {
+        if (index >= compiled.length - 4 || (message.role !== 'tool' && message.role !== 'assistant')) return message
+        if (typeof message.content === 'string' && message.content.length > 2048) {
+          return { ...message, content: offloadText(message.content) }
+        }
+        if (Array.isArray(message.content)) {
+          return {
+            ...message,
+            content: message.content.map(part =>
+              typeof part?.text === 'string' && part.text.length > 2048
+                ? { ...part, text: offloadText(part.text) }
+                : part),
+          }
+        }
+        return message
+      })
+      result = { ...result, messages: dietMessages }
+    }
+
     let size = byteLength(result)
 
     if (size > budget) {
